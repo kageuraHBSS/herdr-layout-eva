@@ -4,6 +4,8 @@ import {
   isNewer,
   due,
   DAY,
+  updateNotice,
+  versionLabel,
 } from "../mods/eva-chrome/update.js";
 import { VERSION } from "../mods/eva-chrome/version.js";
 
@@ -49,6 +51,45 @@ describe("due", () => {
   it("一天內不重複檢查", () => {
     expect(due(0, DAY - 1)).toBe(false);
     expect(due(0, DAY)).toBe(true);
+  });
+});
+
+describe("updateNotice", () => {
+  it("通報新版本，點了開 releases 頁", () => {
+    const n = updateNotice("0.11.0");
+    expect(n.title).toBe("EVA LAYOUT v0.11.0 OUT");
+    expect(n.level).toBe("info");
+    expect(n.action).toEqual({ name: "eva-chrome.releases" });
+  });
+
+  it("一直留著，直到使用者關掉（timeout 要是有限的數字，Herdr 會把它轉成 u64 毫秒）", () => {
+    const { timeout } = updateNotice("0.11.0");
+    expect(Number.isFinite(timeout)).toBe(true);
+    expect(timeout).toBeGreaterThanOrEqual(30 * DAY);
+  });
+});
+
+describe("versionLabel", () => {
+  it("平常只顯示目前版本", () => {
+    expect(versionLabel("0.11.0", null)).toEqual({
+      text: "v0.11.0",
+      newer: false,
+    });
+    expect(versionLabel("0.11.0", "0.11.0")).toEqual({
+      text: "v0.11.0",
+      newer: false,
+    });
+  });
+
+  it("GitHub 上有比較新的版本時顯示箭頭和新版", () => {
+    expect(versionLabel("0.11.0", "0.12.0")).toEqual({
+      text: "v0.11.0 → v0.12.0",
+      newer: true,
+    });
+  });
+
+  it("本機比 GitHub 新（還沒發 release）時不算", () => {
+    expect(versionLabel("0.12.0", "0.11.0").newer).toBe(false);
   });
 });
 

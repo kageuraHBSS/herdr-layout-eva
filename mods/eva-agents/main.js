@@ -5,7 +5,7 @@ import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout } from "herdr";
 // setBadge arrived in Herdr 0.1.16: a named import would fail to load on older versions.
 import * as herdr from "herdr";
-import { C, MINCHO, MONO, TONE, LABEL, cut, fill, stroke, line, hazard, blink, motion, unzoom } from "./eva.js";
+import { C, mincho, MONO, TONE, LABEL, cut, fill, stroke, line, hazard, blink, motion, unzoom } from "./eva.js";
 import { startSync, syncRate, sessionStats, agentVersion, formatSize } from "./sync.js";
 
 const DIGITAL = "Digital-7 Mono";
@@ -37,8 +37,9 @@ function toggleSidebar() {
 
 // Drops what an agent puts before its title: a status glyph or spinner and the separator
 // after it ("✦  Working", "⠋ - Thinking"), and Codex's blinking "[ ! ] " / "[ . ] " mark.
-// Stops at an opening bracket or quote, so a title that starts with one ("[web] login") keeps it.
-const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
+// Stops at an opening bracket or quote, so a title that starts with one ("[web] login") keeps it,
+// and at an emoji ("🔴 login", "❤️ deploy"), except for known status marks.
+const clean = (s) => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
 
 function leadPanes(all) {
   const leads = new Map();
@@ -62,8 +63,10 @@ function title(tab, l) {
 const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
 // A sub-agent without a pane isn't in agents(): its raw word, error counting as
 // blocked. It's never done: it reports to its parent, and the parent's done is the news.
+// A kept sub-agent (one with a pane) is in agents() too: it keeps its own status, done included.
 const kidStatus = (k, listed) => {
-  const s = listed.get(k.address) ?? k.status;
+  if (listed.has(k.address)) return listed.get(k.address);
+  const s = k.status;
   return s === "error" ? "blocked" : s === "done" ? "idle" : s;
 };
 const SORTS = [
@@ -132,7 +135,7 @@ export default class Agents extends View {
   // The lit status tab; with `all`, the four of them, unlit ones outlined.
   tabs(status, all) {
     const tab = (s) => div().flex_none().px(6).h(20).flex().items_center()
-      .font_family(MINCHO).font_weight(700).text_size(13).line_height(1)
+      .font_family(mincho()).font_weight(700).text_size(13).line_height(1)
       .when(s === status, (d) => d.bg(TONE[s]).text_color(C.ink))
       .when(s !== status, (d) => d.border(1).border_color(C.dim + "66").text_color(C.dim))
       .child(LABEL[s]);
@@ -314,7 +317,7 @@ export default class Agents extends View {
     // Blocked, the number gives way to a blinking 警告; the gauge still shows the rate.
     const number = (size) => blocked
       ? blink(`warn-${a.address}`, h_flex().gap(6).items_end()
-        .child(div().font_family(MINCHO).font_weight(700).text_size(Math.round(size * 0.62)).line_height(1).text_color(C.red).child("警告"))
+        .child(div().font_family(mincho()).font_weight(700).text_size(Math.round(size * 0.62)).line_height(1).text_color(C.red).child("警告"))
         .child(div().pb(2).text_size(11).font_weight(700).line_height(1).text_color(C.orange).child("WARNING")))
       : h_flex().gap(3).items_end()
         .child(div().font_family(DIGITAL).text_size(size).line_height(1).whitespace_nowrap().text_color(tone).child(value))
@@ -350,7 +353,7 @@ export default class Agents extends View {
     // card (idle ones are the ones people look at). Muted.
     const counts = sessionStats(a.address);
     const record = (kanji, text) => h_flex().gap(4).items_end().line_height(1)
-      .child(div().font_family(MINCHO).font_weight(700).text_size(9).text_color(C.muted).child(kanji))
+      .child(div().font_family(mincho()).font_weight(700).text_size(9).text_color(C.muted).child(kanji))
       .child(div().font_family(MONO).text_size(9).text_color(C.muted).child(text));
     const records = counts && [record("再起動", String(counts.restarts).padStart(2, "0")), record("記録", formatSize(counts.bytes))];
     // The session's CLI version beside T+, orange once the installed claude is newer (restart to update).
@@ -367,12 +370,12 @@ export default class Agents extends View {
         .child(div().flex_1())
         .when(above && Boolean(ticker), el => el.child(ticker))
         .when(above, el => el.child(h_flex().h(12).flex_none().gap(6).items_end()
-          .child(div().font_family(MINCHO).font_weight(700).text_size(12).line_height(1).text_color(C.white).child("同調率"))
+          .child(div().font_family(mincho()).font_weight(700).text_size(12).line_height(1).text_color(C.white).child("同調率"))
           .child(div().text_size(8).font_weight(700).line_height(1).text_color(C.orange).child("SYNC RATE"))))
         .child(h_flex().h(above ? rh - 15 - lift : rh).flex_none().gap(8).items_end().min_w(0)
           .when(label, el => el.child(v_flex().w(46).flex_none().pb(3).gap(3).line_height(1)
             .when(Boolean(ticker), el => el.child(ticker))
-            .child(div().font_family(MINCHO).font_weight(700).text_size(12).text_color(C.white).child("同調率"))
+            .child(div().font_family(mincho()).font_weight(700).text_size(12).text_color(C.white).child("同調率"))
             .child(div().text_size(8).font_weight(700).text_color(C.orange).child("SYNC RATE"))))
           .child(h_flex().flex_1().min_w(0).justify_end().child(number(size))))
         .child(gauge));
@@ -401,7 +404,9 @@ export default class Agents extends View {
     const tabCounts = new Map();
     for (const a of list) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
     const byPriority = sort.id === "priority";
-    const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...this.tree(all, a.address).map((s) => RANK[kidStatus(s.t, this.listed)] ?? 0))]));
+    // A helper's done is its own row's news: it doesn't pull a working parent out of Working.
+    const kidRank = (k) => { const s = kidStatus(k, this.listed); return RANK[s === "done" ? "idle" : s] ?? 0; };
+    const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...this.tree(all, a.address).map((s) => kidRank(s.t)))]));
     const rankOf = (a) => urgency.get(a.address);
     if (byPriority) list = [...list].sort((x, y) => rankOf(y) - rankOf(x) || this.since(y) - this.since(x) || y.seq - x.seq);
     const pinned = list.filter((a) => a.pinned);
@@ -470,13 +475,15 @@ export default class Agents extends View {
         return h_flex()
           .id(`ag-${a.address}`)
           .h(26)
-          .px(8)
+          .mx(6)
+          .px(2)
           .flex_none()
           .items_center()
           .gap(4)
+          .when(a.focused, (el) => el.bg("#ff6a0026"))
           .hover((s) => s.bg(t.hover))
           .on_click(() => run("pane.focus", { pane: a.pane }))
-          .child(div().flex_1().min_w(0).whitespace_nowrap().text_right().text_color(t.muted).child(String(i + 1)))
+          .child(div().flex_1().min_w(0).whitespace_nowrap().text_right().text_color(a.focused ? C.orange : t.muted).child(String(i + 1)))
           .child(h_flex().w(14).flex_none().items_center().justify_center().child(this.status(t, a, true)));
       }
       const when = this.since(a);
@@ -534,7 +541,7 @@ export default class Agents extends View {
           cx.notify();
         })
         .child(div().truncate().font_weight(700).text_size(10.5).text_color(t[g.status] ?? t.dim)
-          .when(byPriority || g.id === "pinned", (el) => el.font_family(MINCHO).text_size(13))
+          .when(byPriority || g.id === "pinned", (el) => el.font_family(mincho()).text_size(13))
           .child((g.label ?? "").toUpperCase()))
         .when(byPriority || !open, (el) => el.child(div().text_color(t.dim).child(String(g.members.length))))
         .child(div().flex_1())
@@ -570,7 +577,7 @@ export default class Agents extends View {
             .flex_none()
             .items_end()
             .gap(8)
-            .child(div().font_family(MINCHO).font_weight(700).text_size(32).line_height(1).mb(-2).text_color(C.white).child("稼働体"))
+            .child(div().font_family(mincho()).font_weight(700).text_size(32).line_height(1).mb(-2).text_color(C.white).child("稼働体"))
             .child(div().text_size(10.5).line_height(1).font_weight(700).text_color(C.orange).child("AGENTS"))
             .child(div().flex_1())
             .child(div().absolute().left(14).right(14).bottom(4).h(10).child(line([[0, 9], [this.width - 46, 9], [this.width - 30, 0]], C.orange)))

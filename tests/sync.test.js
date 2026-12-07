@@ -1,13 +1,18 @@
 import { describe, it, expect } from "vitest";
+import { execFileSync } from "node:child_process";
 import {
   claudeRate,
   codexRate,
   opencodeRate,
+  catalogPath,
+  catalogQuery,
+  rememberFound,
   elapsedMs,
   handoverResumedAt,
   formatSize,
   claudeVersion,
   isOlder,
+  windowsReading,
 } from "../mods/eva-agents/sync.js";
 
 const line = (o) => JSON.stringify(o);
@@ -83,6 +88,78 @@ describe("opencodeRate", () => {
   it("沒有 tokens 或 window 時回傳 null", () => {
     expect(opencodeRate(null, 1050000)).toBeNull();
     expect(opencodeRate({ input: 10 }, null)).toBeNull();
+  });
+});
+
+describe("catalogPath", () => {
+  it("組出 models.dev catalog 的 json_extract 路徑", () => {
+    expect(catalogPath("zai-coding-plan", "glm-5.3-flash")).toBe(
+      '$."zai-coding-plan".models."glm-5.3-flash".limit.context',
+    );
+  });
+
+  it("跳脫 id 裡的單引號，好放進 SQL 字串", () => {
+    expect(catalogPath("it's", "mo'del")).toBe(
+      "$.\"it''s\".models.\"mo''del\".limit.context",
+    );
+  });
+});
+
+describe("rememberFound", () => {
+  it("查到才記住，查不到下一輪再查", async () => {
+    const answers = [null, 200000];
+    let calls = 0;
+    const window = rememberFound(async () => answers[calls++]);
+    expect(await window("p", "m")).toBe(null);
+    expect(await window("p", "m")).toBe(200000);
+    expect(await window("p", "m")).toBe(200000);
+    expect(calls).toBe(2);
+  });
+
+  it("每個 provider/model 各記各的", async () => {
+    const window = rememberFound(async (p, m) => `${p}:${m}`);
+    expect(await window("a", "x")).toBe("a:x");
+    expect(await window("b", "y")).toBe("b:y");
+  });
+});
+
+describe("catalogQuery", () => {
+  const catalog = (context) =>
+    JSON.stringify({
+      updatedAt: 1,
+      body: JSON.stringify({
+        "zai-coding-plan": { models: { "glm-5.3-flash": { limit: { context } } } },
+      }),
+    });
+  const row = {
+    v2: `insert into kv values ('models-dev:v2:catalog', '${catalog(200000)}', 1, 1);`,
+    meta: `insert into kv values ('models-dev:v3:catalog:meta', '{"updatedAt":3,"etag":"x"}', 2, 3);`,
+    v3: `insert into kv values ('models-dev:v3:catalog', '${catalog(1000000)}', 2, 2);`,
+  };
+  const run = (model, ...rows) =>
+    execFileSync(
+      "sqlite3",
+      [
+        ":memory:",
+        `create table kv (key text primary key, value text not null,
+          time_created integer not null, time_updated integer not null);`,
+        ...rows,
+        catalogQuery("zai-coding-plan", model),
+      ],
+      { encoding: "utf8" },
+    ).trim();
+
+  it("讀得到 opencode 2.4.1 的 models-dev:v3:catalog", () => {
+    expect(run("glm-5.3-flash", row.meta, row.v3)).toBe("1000000");
+  });
+
+  it("舊版 opencode 的 models-dev:v2:catalog 一樣讀得到", () => {
+    expect(run("glm-5.3-flash", row.v2)).toBe("200000");
+  });
+
+  it("兩個版本都快取時只回最新那一列；查不到的 model 回空", () => {
+    expect(run("glm-5.3-flash", row.v2, row.meta, row.v3)).toBe("1000000");
+    expect(run("no-such-model", row.v2, row.meta, row.v3)).toBe("");
   });
 });
 
@@ -169,5 +246,29 @@ describe("isOlder", () => {
   it("任一邊不知道就不算舊", () => {
     expect(isOlder("2.1.1", null)).toBe(false);
     expect(isOlder(undefined, "2.1.1")).toBe(false);
+  });
+});
+
+// Windows: win.ps1 returns the raw lines for one agent; windowsReading turns them into a rate.
+describe("windowsReading", () => {
+  const claude = (extra = {}) => ({
+    kind: "claude",
+    usage: assistant({ input_tokens: 250000 }),
+    settings: "{}",
+    ...extra,
+  });
+
+  it("Codex 從 token_count 算出剩餘比例", () => {
+    const usage = line({ payload: { type: "token_count", info: { last_token_usage: { input_tokens: 50000 }, model_context_window: 200000 } } });
+    expect(windowsReading({ kind: "codex", usage })).toBeCloseTo(75);
+  });
+
+  it("Claude 從 usage 算出剩餘比例", () => {
+    expect(windowsReading(claude())).toBeCloseTo(75);
+  });
+
+  it("settings 空字串當作沒有設定；有 autoCompactWindow 時照它算", () => {
+    expect(windowsReading(claude({ settings: "" }))).toBeCloseTo(75);
+    expect(windowsReading(claude({ settings: JSON.stringify({ autoCompactWindow: 500000 }) }))).toBeCloseTo(50);
   });
 });

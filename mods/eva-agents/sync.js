@@ -10,10 +10,19 @@
 // and `claude --version` (every 10 min) to flag Claude Code sessions older than
 // the installed CLI.
 // Nothing leaves the machine.
+//
+// Windows: one PowerShell run of win.ps1 per poll does the same reads (Claude Code and Codex;
+// Codex via its rollout files, no sqlite3; OpenCode isn't read) and hands back the raw lines,
+// which the parsers below turn into a rate. Windows pids, so a fish.exe that nests more fish.exe
+// still leads to its agent.
 
-import { terminals, exec, home, readTextFile } from "herdr";
+import { terminals, exec, home, readTextFile, window, appHome } from "herdr";
 
 const POLL = 15000;
+// A PowerShell run costs 1-2 s.
+const WINDOWS_POLL = 20000;
+const WINDOWS_READERS = new Set(["claude", "codex"]);
+const isWindows = () => window()?.platform === "windows";
 const CLAUDE_WINDOW = 1000000;
 const rates = new Map();
 const stats = new Map();
@@ -297,6 +306,58 @@ const OPENCODE_QUERIES = {
     order by m.time_created desc limit 1`,
 };
 
+// Model context windows: the models cache file, then the catalog OpenCode keeps
+// in its db (kv, a models-dev:v<N>:catalog key) now that the cache file no
+// longer exists. The catalog row is ~12 MB, so a found window is remembered per
+// model; a miss (db locked, catalog not written yet) is retried on the next poll.
+// The path goes inside a single-quoted SQL literal, hence the doubled quotes.
+const sqlQuote = (s) => s.replaceAll("'", "''");
+export const catalogPath = (provider, model) =>
+  `$."${sqlQuote(provider)}".models."${sqlQuote(model)}".limit.context`;
+
+// OpenCode numbers the key (v2, v3, ...) and drops rows cached under older
+// names, so read whichever is there. The key is a glob, so name a single row:
+// the highest version, in case two are cached. A :meta sibling never matches.
+export const catalogQuery = (provider, model) =>
+  `select json_extract(json_extract(value, '$.body'), '${catalogPath(provider, model)}')
+    from kv where key glob 'models-dev:v*:catalog' order by key desc limit 1`;
+
+export const rememberFound = (lookup) => {
+  const found = new Map();
+  return async (...args) => {
+    const key = args.join("/");
+    if (found.has(key)) return found.get(key);
+    const value = await lookup(...args);
+    if (value) found.set(key, value);
+    return value;
+  };
+};
+
+const opencodeWindow = rememberFound(
+  async (provider, model) =>
+    Number(
+      await sh("jq", [
+        "-r",
+        "--arg",
+        "p",
+        provider,
+        "--arg",
+        "m",
+        model,
+        ".[$p].models[$m].limit.context // empty",
+        `${home()}/.cache/opencode/models.json`,
+      ]).catch(() => ""),
+    ) ||
+    Number(
+      await sh("sqlite3", [
+        "-readonly",
+        `${home()}/.local/share/opencode/opencode.db`,
+        catalogQuery(provider, model),
+      ]).catch(() => ""),
+    ) ||
+    null,
+);
+
 async function opencode(pid) {
   const argv = await sh("ps", ["-o", "command=", "-p", pid]);
   if (!/\bopencode\b/.test(argv) || /\bserve\b/.test(argv)) return null;
@@ -328,31 +389,18 @@ async function opencode(pid) {
   );
   const row = found.filter(Boolean).sort((a, b) => b.at - a.at)[0];
   if (!row) return null;
-  const window =
-    Number(
-      await sh("jq", [
-        "-r",
-        "--arg",
-        "p",
-        row.provider,
-        "--arg",
-        "m",
-        row.model,
-        ".[$p].models[$m].limit.context // empty",
-        `${home()}/.cache/opencode/models.json`,
-      ]),
-    ) || null;
-  return opencodeRate(JSON.parse(row.tokens), window);
+  return opencodeRate(JSON.parse(row.tokens), await opencodeWindow(row.provider, row.model));
 }
 
-// A login shell, so PATH finds claude however it was installed.
+// A login shell, so PATH finds claude however it was installed. On Windows claude is usually a
+// .cmd shim, which only cmd can start.
 const INSTALLED_EVERY = 600000;
 let installed = { version: null, at: -Infinity };
 async function installedClaude() {
   if (Date.now() - installed.at < INSTALLED_EVERY) return;
   installed.at = Date.now();
   installed.version = claudeVersion(
-    await sh("sh", ["-lc", "claude --version"]).catch(() => ""),
+    await (isWindows() ? sh("cmd", ["/c", "claude", "--version"]) : sh("sh", ["-lc", "claude --version"])).catch(() => ""),
   );
 }
 
@@ -372,12 +420,47 @@ export function agentVersion(address) {
     : null;
 }
 
+// What win.ps1 returned for one agent -> its rate. This fork never runs on Windows: the path
+// is kept close to upstream, only cut loose from the compaction count that handover restarts
+// replaced. Restarts aren't read on Windows, so cards there have no 再起動 / 記録 row, and
+// win.ps1 still counts compactions, over the whole transcript each poll, for no one.
+export function windowsReading(r) {
+  if (r.kind === "codex") return codexRate(r.usage ?? "");
+  return claudeRate(r.usage ?? "", JSON.parse(r.settings || "{}"));
+}
+
+async function pollWindows(live) {
+  const args = live.map((t) => `T|${t.address}|${t.pid}|${t.program.key}|${t.foreground?.cwd ?? t.cwd ?? ""}`);
+  const r = await exec(
+    "powershell",
+    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", `${appHome()}/mods/eva-agents/win.ps1`, ...args],
+    { timeout: 120000 }, // the first scan of a big transcript can take a while
+  );
+  if (r.code !== 0) throw new Error(r.stderr || "win.ps1 failed");
+  const found = JSON.parse(r.stdout.trim() || "{}");
+  for (const t of live) {
+    const raw = found[t.address];
+    if (!raw) {
+      rates.delete(t.address);
+      versions.delete(t.address);
+      continue;
+    }
+    raw.version ? versions.set(t.address, raw.version) : versions.delete(t.address);
+    const rate = windowsReading(raw);
+    rate == null ? rates.delete(t.address) : rates.set(t.address, rate);
+  }
+}
+
 async function poll() {
+  const onWindows = isWindows();
+  const reads = (key) => (onWindows ? WINDOWS_READERS.has(key) : Boolean(READERS[key]));
   const live = terminals().filter(
-    (t) => READERS[t.program?.key] && !t.address.includes("/"),
+    (t) => reads(t.program?.key) && !t.address.includes("/"),
   );
   if (live.some((t) => t.program.key === "claude")) await installedClaude();
-  for (const t of live) {
+  // One failed run (PowerShell busy, a file mid-write) keeps the last readings.
+  if (onWindows && live.length) await pollWindows(live).catch(() => {});
+  for (const t of onWindows ? [] : live) {
     try {
       let value = null;
       for (const pid of await descendants(t.pid)) {
@@ -401,7 +484,7 @@ export function startSync(cx) {
     for (;;) {
       await poll();
       cx.notify();
-      await cx.sleep(POLL);
+      await cx.sleep(isWindows() ? WINDOWS_POLL : POLL);
     }
   });
 }
